@@ -1,10 +1,13 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
+const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const pkg = JSON.parse(
   execFileSync(process.execPath, [join(root, "scripts/npm-package-json.mjs")], {
@@ -12,6 +15,10 @@ const pkg = JSON.parse(
   }),
 );
 const tarball = join(root, "dist-pack", `${pkg.name}-${pkg.version}.tgz`);
+const tarballBytes = readFileSync(tarball);
+const tarballSha256 = createHash("sha256").update(tarballBytes).digest("hex");
+const tarballShasum = createHash("sha1").update(tarballBytes).digest("hex");
+const tarballIntegrity = `sha512-${createHash("sha512").update(tarballBytes).digest("base64")}`;
 const scratch = mkdtempSync(join(tmpdir(), "ambient-install-"));
 const env = {
   ...process.env,
@@ -20,16 +27,93 @@ const env = {
   AMB_HOME: join(scratch, "private"),
   XDG_CONFIG_HOME: join(scratch, "config"),
   XDG_CACHE_HOME: join(scratch, "cache"),
+  npm_config_cache: join(scratch, "npm-cache"),
 };
 const npm = (args) =>
-  execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
+  execFileAsync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
     cwd: scratch,
     env,
-    stdio: "pipe",
     timeout: 120_000,
+    maxBuffer: 10 * 1024 * 1024,
     shell: process.platform === "win32",
   });
-const hash = () => createHash("sha256").update(readFileSync(tarball)).digest("hex");
+const upstreamRegistry = (process.env.npm_config_registry || "https://registry.npmjs.org").replace(
+  /\/+$/,
+  "",
+);
+
+// npm ignores npm-shrinkwrap.json inside direct `file:` tarballs because pacote strips `_`-prefixed
+// fields and only registry packuments carry `_hasShrinkwrap: true` (set by the registry on publish).
+// Serve the packed tarball through an ephemeral loopback registry so verification exercises the real
+// published install path and enforces the bundled shrinkwrap even after upstream transitive releases.
+async function startRegistry() {
+  const tarballPath = "/__verify__/tarball.tgz";
+  let servedTarball = 0;
+  const server = createServer((req, res) => {
+    const rawUrl = req.url ?? "/";
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(rawUrl, "http://127.0.0.1").pathname);
+    } catch {
+      res.writeHead(400);
+      res.end("Bad Request");
+      return;
+    }
+    if (pathname === `/${pkg.name}`) {
+      const { port } = server.address();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          name: pkg.name,
+          "dist-tags": { latest: pkg.version },
+          versions: {
+            [pkg.version]: {
+              ...pkg,
+              _id: `${pkg.name}@${pkg.version}`,
+              _hasShrinkwrap: true,
+              dist: {
+                shasum: tarballShasum,
+                integrity: tarballIntegrity,
+                tarball: `http://127.0.0.1:${port}${tarballPath}`,
+              },
+            },
+          },
+        }),
+      );
+      return;
+    }
+    if (pathname === tarballPath) {
+      servedTarball += 1;
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": tarballBytes.length,
+      });
+      res.end(tarballBytes);
+      return;
+    }
+    if (rawUrl.startsWith("/") && !rawUrl.startsWith("//")) {
+      res.writeHead(302, { location: `${upstreamRegistry}${rawUrl}` });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not Found");
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    getServedTarballCount: () => servedTarball,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(resolve);
+      }),
+  };
+}
 function check(prefix) {
   const installed = join(
     prefix,
@@ -77,11 +161,12 @@ function check(prefix) {
       throw new Error(`Installed dependency drift: ${path} ${actual.version} != ${locked.version}`);
   }
 }
+const registry = await startRegistry();
 try {
   for (const kind of ["fresh", "upgrade"]) {
     const prefix = join(scratch, kind);
     if (kind === "upgrade")
-      npm([
+      await npm([
         "install",
         "--global",
         "--prefix",
@@ -90,16 +175,28 @@ try {
         "--no-audit",
         "--no-fund",
       ]);
-    npm(["install", "--global", "--prefix", prefix, tarball, "--no-audit", "--no-fund"]);
+    await npm([
+      "install",
+      "--global",
+      "--prefix",
+      prefix,
+      `${pkg.name}@${pkg.version}`,
+      `--registry=${registry.url}`,
+      "--no-audit",
+      "--no-fund",
+    ]);
     check(prefix);
     process.stdout.write(
       `Verified ${kind}: ${pkg.version}, locked dependencies, TUI and lazy tools\n`,
     );
   }
+  if (registry.getServedTarballCount() < 1)
+    throw new Error("Packed tarball was not fetched from the verification registry");
   writeFileSync(
     join(root, "dist-pack", `${pkg.name}-${pkg.version}.verified.json`),
-    `${JSON.stringify({ version: pkg.version, sha256: hash(), node: process.version })}\n`,
+    `${JSON.stringify({ version: pkg.version, sha256: tarballSha256, node: process.version })}\n`,
   );
 } finally {
+  await registry.close();
   rmSync(scratch, { recursive: true, force: true });
 }
